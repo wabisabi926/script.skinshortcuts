@@ -15,6 +15,8 @@ from ..playlists import parse_smart_playlist, playlists_base_path, unpack_multip
 from .browse import normalize_image
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..models.menu import Content, IconOverrides
 
 log = get_logger("ContentProvider")
@@ -169,8 +171,24 @@ def _collection(result: dict | None, key: str) -> list:
     return result.get(key) or []
 
 
+def _favourites_action(fav: dict) -> str:
+    """The action a Kodi favourite runs, by its type; empty for no target or unknown type."""
+    fav_type = fav.get("type", "")
+    path = fav.get("path", "")
+    if fav_type == "window":
+        window = fav.get("window", "")
+        param = fav.get("windowparameter", "")
+        if not window:
+            return ""
+        return f"ActivateWindow({window},{param},return)" if param else f"ActivateWindow({window})"
+    builtins = {"media": "PlayMedia", "script": "RunScript", "androidapp": "StartAndroidActivity"}
+    if fav_type in builtins and path:
+        return f"{builtins[fav_type]}({path})"
+    return ""
+
+
 class ContentProvider:
-    """Resolves dynamic content references to shortcuts."""
+    """Provider that resolves dynamic content references to shortcuts."""
 
     def __init__(self, icon_overrides: IconOverrides | None = None) -> None:
         """Take the icon overrides; resolved content is cached per instance."""
@@ -441,37 +459,13 @@ class ContentProvider:
         shortcuts = []
         for fav in favourites:
             title = fav.get("title", "")
-            fav_type = fav.get("type", "")
-            thumb = fav.get("thumbnail", "")
-
-            action = ""
-            if fav_type == "media":
-                path = fav.get("path", "")
-                if path:
-                    action = f"PlayMedia({path})"
-            elif fav_type == "window":
-                window = fav.get("window", "")
-                param = fav.get("windowparameter", "")
-                if window:
-                    if param:
-                        action = f"ActivateWindow({window},{param},return)"
-                    else:
-                        action = f"ActivateWindow({window})"
-            elif fav_type == "script":
-                path = fav.get("path", "")
-                if path:
-                    action = f"RunScript({path})"
-            elif fav_type == "androidapp":
-                path = fav.get("path", "")
-                if path:
-                    action = f"StartAndroidActivity({path})"
-
+            action = _favourites_action(fav)
             if title and action:
                 shortcuts.append(
                     ResolvedShortcut(
                         label=title,
                         action=action,
-                        icon=thumb or "DefaultFavourites.png",
+                        icon=fav.get("thumbnail", "") or "DefaultFavourites.png",
                     )
                 )
 
@@ -578,44 +572,39 @@ class ContentProvider:
             for label, action, icon in settings
         ]
 
+    _LIBRARY_TARGETS: dict[str, Callable[[ContentProvider], list[ResolvedShortcut]]] = {
+        "genres": lambda p: p._get_video_genres("movie"),
+        "moviegenres": lambda p: p._get_video_genres("movie"),
+        "tvgenres": lambda p: p._get_video_genres("tvshow"),
+        "musicgenres": lambda p: p._get_music_genres(),
+        "years": lambda p: p._get_video_years("movie"),
+        "movieyears": lambda p: p._get_video_years("movie"),
+        "tvyears": lambda p: p._get_video_years("tvshow"),
+        "studios": lambda p: p._get_video_node("movies", "studios", "DefaultStudios.png"),
+        "moviestudios": lambda p: p._get_video_node("movies", "studios", "DefaultStudios.png"),
+        "tvstudios": lambda p: p._get_video_node("tvshows", "studios", "DefaultStudios.png"),
+        "tags": lambda p: p._get_video_node("movies", "tags", "DefaultTags.png"),
+        "movietags": lambda p: p._get_video_node("movies", "tags", "DefaultTags.png"),
+        "tvtags": lambda p: p._get_video_node("tvshows", "tags", "DefaultTags.png"),
+        "actors": lambda p: p._get_video_node("movies", "actors", "DefaultActor.png"),
+        "movieactors": lambda p: p._get_video_node("movies", "actors", "DefaultActor.png"),
+        "tvactors": lambda p: p._get_video_node("tvshows", "actors", "DefaultActor.png"),
+        "directors": lambda p: p._get_video_node("movies", "directors", "DefaultDirector.png"),
+        "moviedirectors": lambda p: p._get_video_node(
+            "movies", "directors", "DefaultDirector.png"
+        ),
+        "artists": lambda p: p._get_music_artists(),
+        "albums": lambda p: p._get_music_albums(),
+    }
+
     def _resolve_library(self, target: str) -> list[ResolvedShortcut]:
         """Resolve a library field target into one shortcut per value."""
         cache_key = f"library_{target}"
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        shortcuts: list[ResolvedShortcut] = []
-        target_lower = target.lower()
-
-        if target_lower in ("genres", "moviegenres"):
-            shortcuts = self._get_video_genres("movie")
-        elif target_lower == "tvgenres":
-            shortcuts = self._get_video_genres("tvshow")
-        elif target_lower == "musicgenres":
-            shortcuts = self._get_music_genres()
-        elif target_lower in ("years", "movieyears"):
-            shortcuts = self._get_video_years("movie")
-        elif target_lower == "tvyears":
-            shortcuts = self._get_video_years("tvshow")
-        elif target_lower in ("studios", "moviestudios"):
-            shortcuts = self._get_video_node("movies", "studios", "DefaultStudios.png")
-        elif target_lower == "tvstudios":
-            shortcuts = self._get_video_node("tvshows", "studios", "DefaultStudios.png")
-        elif target_lower in ("tags", "movietags"):
-            shortcuts = self._get_video_node("movies", "tags", "DefaultTags.png")
-        elif target_lower == "tvtags":
-            shortcuts = self._get_video_node("tvshows", "tags", "DefaultTags.png")
-        elif target_lower in ("actors", "movieactors"):
-            shortcuts = self._get_video_node("movies", "actors", "DefaultActor.png")
-        elif target_lower == "tvactors":
-            shortcuts = self._get_video_node("tvshows", "actors", "DefaultActor.png")
-        elif target_lower in ("directors", "moviedirectors"):
-            shortcuts = self._get_video_node("movies", "directors", "DefaultDirector.png")
-        elif target_lower == "artists":
-            shortcuts = self._get_music_artists()
-        elif target_lower == "albums":
-            shortcuts = self._get_music_albums()
-
+        list_values = self._LIBRARY_TARGETS.get(target.lower())
+        shortcuts = list_values(self) if list_values else []
         self._cache[cache_key] = shortcuts
         return shortcuts
 

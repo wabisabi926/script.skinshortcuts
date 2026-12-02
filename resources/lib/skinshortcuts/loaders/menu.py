@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
 
 from ..exceptions import MenuConfigError
 from ..log import notify
@@ -38,6 +39,12 @@ from .base import (
     report_missing,
     warn_duplicate_names,
 )
+
+if TYPE_CHECKING:
+    import xml.etree.ElementTree as ET
+    from collections.abc import Callable
+
+A = TypeVar("A", Action, DefaultAction)
 
 
 def load_menus(path: str | Path) -> MenuConfig:
@@ -415,7 +422,7 @@ def _parse_item(
     is_widget_submenu: bool = False,
     icon_overrides: IconOverrides | None = None,
 ) -> MenuItem | None:
-    """Parse an item element: label, icon, actions, includes, properties and protection."""
+    """Parse an item element, its actions, properties and protection; reports no name or label."""
     overrides = icon_overrides or IconOverrides()
     item_name = get_attr(elem, "name")
     label = get_text(elem, "label")
@@ -427,31 +434,14 @@ def _parse_item(
         report_missing("Menu Error", path, elem, "<label>", scope=scope)
         return None
 
-    actions = []
-    includes = []
-    seen_action = False
-
-    for child in elem:
-        if child.tag == "action" and child.text:
-            seen_action = True
-            actions.append(Action(
-                action=child.text.strip(),
-                condition=get_attr(child, "condition") or "",
-            ))
-        elif child.tag == "skinshortcuts":
-            include_name = get_attr(child, "include")
-            if include_name:
-                includes.append(IncludeRef(
-                    name=include_name,
-                    condition=get_attr(child, "condition") or "",
-                    after_onclick=seen_action,
-                ))
-
-    properties = {}
-    for prop_elem in elem.findall("property"):
-        prop_name = get_attr(prop_elem, "name")
-        if prop_name and prop_elem.text:
-            properties[prop_name] = prop_elem.text.strip()
+    actions, includes = _parse_actions(
+        elem,
+        lambda child: Action(
+            action=(child.text or "").strip(),
+            condition=get_attr(child, "condition") or "",
+        ),
+    )
+    properties = _parse_properties(elem)
 
     if is_widget_submenu and "widgetLabel" not in properties:
         properties["widgetLabel"] = label
@@ -496,36 +486,17 @@ def _parse_item(
     )
 
 
-def _parse_defaults(elem) -> MenuDefaults:
-    """Parse a defaults element: properties, actions and includes every item in the menu gets."""
-    if elem is None:
-        return MenuDefaults()
-
-    properties = {}
-    for prop_elem in elem.findall("property"):
-        name = get_attr(prop_elem, "name")
-        if name and prop_elem.text:
-            properties[name] = prop_elem.text.strip()
-
-    widget_attr = get_attr(elem, "widget")
-    if widget_attr:
-        properties["widget"] = widget_attr
-    background_attr = get_attr(elem, "background")
-    if background_attr:
-        properties["background"] = background_attr
-
-    actions = []
-    includes = []
+def _parse_actions(
+    elem, make_action: Callable[[ET.Element], A]
+) -> tuple[list[A], list[IncludeRef]]:
+    """Parse <action> and <skinshortcuts include> children; includes flag if action came first."""
+    actions: list[A] = []
+    includes: list[IncludeRef] = []
     seen_action = False
-
     for child in elem:
         if child.tag == "action" and child.text:
             seen_action = True
-            actions.append(DefaultAction(
-                action=child.text.strip(),
-                when=get_attr(child, "when") or "before",
-                condition=get_attr(child, "condition") or "",
-            ))
+            actions.append(make_action(child))
         elif child.tag == "skinshortcuts":
             include_name = get_attr(child, "include")
             if include_name:
@@ -534,6 +505,40 @@ def _parse_defaults(elem) -> MenuDefaults:
                     condition=get_attr(child, "condition") or "",
                     after_onclick=seen_action,
                 ))
+    return actions, includes
+
+
+def _parse_properties(elem) -> dict[str, str]:
+    """Parse <property name> children that have text."""
+    properties = {}
+    for prop_elem in elem.findall("property"):
+        name = get_attr(prop_elem, "name")
+        if name and prop_elem.text:
+            properties[name] = prop_elem.text.strip()
+    return properties
+
+
+def _parse_defaults(elem) -> MenuDefaults:
+    """Parse a defaults element: properties, actions and includes every item in the menu gets."""
+    if elem is None:
+        return MenuDefaults()
+
+    properties = _parse_properties(elem)
+    widget_attr = get_attr(elem, "widget")
+    if widget_attr:
+        properties["widget"] = widget_attr
+    background_attr = get_attr(elem, "background")
+    if background_attr:
+        properties["background"] = background_attr
+
+    actions, includes = _parse_actions(
+        elem,
+        lambda child: DefaultAction(
+            action=(child.text or "").strip(),
+            when=get_attr(child, "when") or "before",
+            condition=get_attr(child, "condition") or "",
+        ),
+    )
 
     return MenuDefaults(
         properties=properties,
@@ -574,41 +579,35 @@ def _parse_shortcut_groupings(
 ) -> list[Shortcut | ShortcutGroup | Content | Input]:
     """Parse the groupings a menu gets: its own <groupings menu>, else the default one."""
     overrides = icon_overrides or IconOverrides()
-    default_elem = None
-    menu_elem = None
-
-    for elem in root.findall("groupings"):
-        menu_attr = get_attr(elem, "menu") or ""
-        if menu_attr and menu_id and menu_attr == menu_id:
-            menu_elem = elem
-            break
-        if not menu_attr and default_elem is None:
-            default_elem = elem
-
-    groupings_elem = menu_elem if menu_elem is not None else default_elem
+    groupings_elem = _groupings_for_menu(root, menu_id)
     if groupings_elem is None:
         return []
 
+    parsers = {
+        "group": lambda child: _parse_shortcut_group(child, path, overrides),
+        "shortcut": lambda child: _parse_shortcut(child, path, overrides),
+        "content": lambda child: parse_content(child, path, "Shortcut Error"),
+        "input": lambda child: _parse_input(child, path, overrides),
+    }
     items: list[Shortcut | ShortcutGroup | Content | Input] = []
     for child in groupings_elem:
-        if child.tag == "group":
-            group = _parse_shortcut_group(child, path, overrides)
-            if group:
-                items.append(group)
-        elif child.tag == "shortcut":
-            shortcut = _parse_shortcut(child, path, overrides)
-            if shortcut:
-                items.append(shortcut)
-        elif child.tag == "content":
-            content = parse_content(child, path, "Shortcut Error")
-            if content:
-                items.append(content)
-        elif child.tag == "input":
-            input_item = _parse_input(child, path, overrides)
-            if input_item:
-                items.append(input_item)
-
+        parse = parsers.get(child.tag)
+        parsed = parse(child) if parse else None
+        if parsed:
+            items.append(parsed)
     return items
+
+
+def _groupings_for_menu(root, menu_id: str):
+    """The <groupings menu> for the menu, else the first <groupings> with no menu."""
+    default_elem = None
+    for elem in root.findall("groupings"):
+        menu_attr = get_attr(elem, "menu") or ""
+        if menu_attr and menu_id and menu_attr == menu_id:
+            return elem
+        if not menu_attr and default_elem is None:
+            default_elem = elem
+    return default_elem
 
 
 def _parse_shortcut_group(

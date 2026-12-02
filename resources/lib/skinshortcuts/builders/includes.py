@@ -11,11 +11,32 @@ from ..constants import extract_path_from_action
 from ..models.menu import submenu_key
 
 if TYPE_CHECKING:
-    from ..models.menu import Menu, MenuItem, SubDialog
+    from collections.abc import Iterator
+
+    from ..models.menu import Action, DefaultAction, Menu, MenuItem, SubDialog
     from ..models.property import PropertySchema
     from ..models.template import TemplateSchema
     from ..models.views import ViewConfig
     from ..userdata import UserData
+
+
+def onclick_actions(item: MenuItem, menu: Menu) -> list[Action | DefaultAction]:
+    """An entry's onclick order: before defaults, conditional, unconditional, after defaults."""
+    defaults = menu.defaults.actions
+    return (
+        [a for a in defaults if a.when == "before"]
+        + [a for a in item.actions if a.condition]
+        + [a for a in item.actions if not a.condition]
+        + [a for a in defaults if a.when == "after"]
+    )
+
+
+def _add_conditional(parent: ET.Element, tag: str, text: str, condition: str) -> None:
+    """Add a child with text, and its condition attribute when it has one."""
+    child = ET.SubElement(parent, tag)
+    child.text = text
+    if condition:
+        child.set("condition", condition)
 
 
 class IncludesBuilder:
@@ -43,87 +64,74 @@ class IncludesBuilder:
     def build(self) -> ET.Element:
         """Build the includes XML tree."""
         root = ET.Element("includes")
+        for menu in self._menus_to_build():
+            self._append_menu_includes(root, menu)
+        for include_name, menu in self._standalone_submenus():
+            root.append(self._build_menu_include(menu, name_override=include_name))
+        self._append_template_includes(root)
+        self._append_view_expressions(root)
+        return root
 
+    def _menus_to_build(self) -> list[Menu]:
+        """Root menus that get includes; a build="auto" menu only when an enabled item opens it."""
         template_menu_names: set[str] = set()
         if self.templates:
-            for submenu_tpl in self.templates.submenus:
-                if submenu_tpl.name:
-                    template_menu_names.add(submenu_tpl.name)
-
-        auto_menus: list[Menu] = []
-        build_menus: list[Menu] = []
-
-        for menu in self.menus:
-            if menu.is_submenu:
-                continue
-            if menu.name in template_menu_names:
-                continue
-            if menu.build == "auto":
-                auto_menus.append(menu)
-            else:
-                build_menus.append(menu)
-
+            template_menu_names = {t.name for t in self.templates.submenus if t.name}
+        root_menus = [
+            m for m in self.menus if not m.is_submenu and m.name not in template_menu_names
+        ]
+        build_menus = [m for m in root_menus if m.build != "auto"]
+        auto_menus = [m for m in root_menus if m.build == "auto"]
         if auto_menus:
-            auto_names = {m.name for m in auto_menus}
-            all_actions = self._get_all_actions(auto_names)
+            all_actions = self._get_all_actions({m.name for m in auto_menus})
             build_menus.extend(
                 m for m in auto_menus if m.action and m.action.lower() in all_actions
             )
+        return build_menus
 
-        for menu in build_menus:
-            include = self._build_menu_include(menu)
-            root.append(include)
+    def _append_menu_includes(self, root: ET.Element, menu: Menu) -> None:
+        """Append a menu's include, followed by any submenu and custom widget includes it builds."""
+        root.append(self._build_menu_include(menu))
+        if "submenu" not in menu.template_only:
+            submenu_include = self._build_submenu_include(menu)
+            if submenu_include is not None:
+                root.append(submenu_include)
+        root.extend(self._build_custom_widget_includes(menu))
 
-            if "submenu" not in menu.template_only:
-                submenu_include = self._build_submenu_include(menu)
-                if submenu_include is not None:
-                    root.append(submenu_include)
-
-            custom_widget_includes = self._build_custom_widget_includes(menu)
-            for cw_include in custom_widget_includes:
-                root.append(cw_include)
-
-        emitted_submenu_names: set[str] = set()
+    def _standalone_submenus(self) -> Iterator[tuple[str, Menu]]:
+        """Standalone template submenus with items, first one per template include name."""
+        emitted: set[str] = set()
         for menu in self.menus:
-            if not menu.is_submenu:
-                continue
-            if not menu.items:
-                continue
-            if menu.name.startswith("custom-"):
-                continue
-            if not menu.template_origin:
-                continue
-            if not menu.standalone:
-                continue
             include_name = menu.template_origin
-            if "/" in include_name:
+            if not (menu.is_submenu and menu.items and menu.standalone and include_name):
                 continue
-            if include_name in emitted_submenu_names:
+            if menu.name.startswith("custom-") or "/" in include_name:
                 continue
-            include = self._build_menu_include(menu, name_override=include_name)
-            root.append(include)
-            emitted_submenu_names.add(include_name)
+            if include_name in emitted:
+                continue
+            emitted.add(include_name)
+            yield include_name, menu
 
-        if self.templates and (self.templates.templates or self.templates.submenus):
-            from .template import TemplateBuilder
+    def _append_template_includes(self, root: ET.Element) -> None:
+        """Append the template builder's includes and variables when templates.xml has templates."""
+        if not self.templates or not (self.templates.templates or self.templates.submenus):
+            return
+        from .template import TemplateBuilder
 
-            template_builder = TemplateBuilder(
-                schema=self.templates,
-                menus=self.menus,
-                property_schema=self.property_schema,
-            )
-            template_root = template_builder.build()
-            for template_include in template_root:
-                root.append(template_include)
+        template_builder = TemplateBuilder(
+            schema=self.templates,
+            menus=self.menus,
+            property_schema=self.property_schema,
+        )
+        root.extend(list(template_builder.build()))
 
-        if self.view_config and self.view_config.content_rules and self.userdata:
-            from .views import ViewExpressionBuilder
+    def _append_view_expressions(self, root: ET.Element) -> None:
+        """Append the view locking expressions when views.xml has content rules."""
+        if not (self.view_config and self.view_config.content_rules and self.userdata):
+            return
+        from .views import ViewExpressionBuilder
 
-            view_builder = ViewExpressionBuilder(self.view_config, self.userdata)
-            for expr in view_builder.build():
-                root.append(expr)
-
-        return root
+        root.extend(ViewExpressionBuilder(self.view_config, self.userdata).build())
 
     def _build_menu_include(self, menu: Menu, name_override: str | None = None) -> ET.Element:
         """Build a menu's include, one entry per item the user left enabled."""
@@ -246,76 +254,50 @@ class IncludesBuilder:
             ET.SubElement(elem, "thumb").text = item.thumb
 
         all_includes = menu.defaults.includes + item.includes
-        before_includes = [i for i in all_includes if not i.after_onclick]
-        after_includes = [i for i in all_includes if i.after_onclick]
-
-        for inc in before_includes:
-            include_elem = ET.SubElement(elem, "include")
-            include_elem.text = inc.name
-            if inc.condition:
-                include_elem.set("condition", inc.condition)
-
-        before_actions = [a for a in menu.defaults.actions if a.when == "before"]
-        after_actions = [a for a in menu.defaults.actions if a.when == "after"]
-        conditional = [a for a in item.actions if a.condition]
-        unconditional = [a for a in item.actions if not a.condition]
-
-        for act in before_actions:
-            onclick = ET.SubElement(elem, "onclick")
-            onclick.text = act.action
-            if act.condition:
-                onclick.set("condition", act.condition)
-
-        for act in conditional + unconditional:
-            onclick = ET.SubElement(elem, "onclick")
-            onclick.text = act.action
-            if act.condition:
-                onclick.set("condition", act.condition)
-
-        for act in after_actions:
-            onclick = ET.SubElement(elem, "onclick")
-            onclick.text = act.action
-            if act.condition:
-                onclick.set("condition", act.condition)
-
-        for inc in after_includes:
-            include_elem = ET.SubElement(elem, "include")
-            include_elem.text = inc.name
-            if inc.condition:
-                include_elem.set("condition", inc.condition)
+        for inc in all_includes:
+            if not inc.after_onclick:
+                _add_conditional(elem, "include", inc.name, inc.condition)
+        for act in onclick_actions(item, menu):
+            _add_conditional(elem, "onclick", act.action, act.condition)
+        for inc in all_includes:
+            if inc.after_onclick:
+                _add_conditional(elem, "include", inc.name, inc.condition)
 
         if item.visible:
             ET.SubElement(elem, "visible").text = item.visible
 
         if not menu.controltype:
-            builtins = {
-                "id": f"$NUMBER[{idx}]",
-                "name": item.name,
-                "menu": menu.template_origin or menu.name,
-                "action": item.action,
-                "path": extract_path_from_action(item.action) if item.action else "",
-                "submenuVisibility": item.name,
-            }
-
-            submenu = self._menu_map.get(submenu_key(menu.name, item.name))
-            if submenu and submenu.items:
-                builtins["hasSubmenu"] = "True"
-
-            all_properties = with_defaults(menu.defaults.properties, item.properties)
-            all_properties.update(self._submenu_paths_for_item(item, menu))
-
-            # a skin value of the same name replaces the default, in the default's slot
-            folded = {key.lower(): key for key in all_properties}
-            for key, value in builtins.items():
-                skin_key = folded.get(key.lower(), key)
-                self._add_property(elem, key, all_properties.pop(skin_key, value))
-
-            for key, value in all_properties.items():
-                if self._is_template_only(key):
-                    continue
-                self._add_property(elem, key, value)
-
+            self._add_item_properties(elem, item, idx, menu)
         return elem
+
+    def _add_item_properties(self, elem: ET.Element, item: MenuItem, idx: int, menu: Menu) -> None:
+        """Add the built-ins, the item's properties over the menu defaults, then submenuPath."""
+        builtins = {
+            "id": f"$NUMBER[{idx}]",
+            "name": item.name,
+            "menu": menu.template_origin or menu.name,
+            "action": item.action,
+            "path": extract_path_from_action(item.action) if item.action else "",
+            "submenuVisibility": item.name,
+        }
+
+        submenu = self._menu_map.get(submenu_key(menu.name, item.name))
+        if submenu and submenu.items:
+            builtins["hasSubmenu"] = "True"
+
+        all_properties = with_defaults(menu.defaults.properties, item.properties)
+        all_properties.update(self._submenu_paths_for_item(item, menu))
+
+        # a skin value of the same name replaces the built-in, in the built-in's slot
+        folded = {key.lower(): key for key in all_properties}
+        for key, value in builtins.items():
+            skin_key = folded.get(key.lower(), key)
+            self._add_property(elem, key, all_properties.pop(skin_key, value))
+
+        for key, value in all_properties.items():
+            if self._is_template_only(key):
+                continue
+            self._add_property(elem, key, value)
 
     @staticmethod
     def _enabled_widgets(submenu: Menu) -> list[MenuItem]:

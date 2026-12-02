@@ -6,7 +6,11 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 try:
     import xbmc
@@ -133,7 +137,7 @@ def build_includes(
     output_path: str | None = None,
     force: bool = False,
 ) -> bool:
-    """Build includes.xml from skin config files, reloading the skin when the output changes."""
+    """Build includes.xml unless up to date, reloading the skin when the output changes."""
     from .exceptions import ConfigError
 
     log.debug(f"build_includes called: path={shortcuts_path}, output={output_path}, force={force}")
@@ -191,14 +195,17 @@ def build_includes(
             log.error("Could not determine output paths")
             return False
 
-        previous = {
-            out_path: hash_file(Path(out_path) / INCLUDES_FILE) for out_path in output_paths
-        }
-
+        includes_hashes: dict[str, str] = {}
+        output_changed = False
         for out_path in output_paths:
             output_file = Path(out_path) / INCLUDES_FILE
+            previous = hash_file(output_file)
             config.build_includes(str(output_file))
             log.info(f"Generated: {output_file}")
+            includes_hash = hash_file(output_file)
+            if includes_hash:
+                includes_hashes[f"includes:{out_path}"] = includes_hash
+            output_changed = output_changed or includes_hash != previous
 
         from .userdata import save_userdata
 
@@ -206,17 +213,7 @@ def build_includes(
             log.info(f"Applied {config.migrated} skin override(s) to userdata")
 
         hashes = generate_config_hashes(shortcuts_path)
-
-        output_changed = False
-        for out_path in output_paths:
-            output_file = Path(out_path) / INCLUDES_FILE
-            includes_hash = hash_file(output_file)
-            if includes_hash:
-                hashes[f"includes:{out_path}"] = includes_hash
-                log.debug(f"Stored includes hash for {out_path}")
-            if includes_hash != previous[out_path]:
-                output_changed = True
-
+        hashes.update(includes_hashes)
         write_hashes(hashes)
         log.debug("Saved config hashes")
 
@@ -240,6 +237,32 @@ def build_includes(
     finally:
         if home:
             home.clearProperty("skinshortcuts-isbuilding")
+
+
+def manage_menus(menu_id: str = "mainmenu", shortcuts_path: str | None = None) -> bool:
+    """Manage a menu in the management dialog, rebuilding includes when it saved changes."""
+    if not shortcuts_path:
+        shortcuts_path = get_shortcuts_path()
+
+    from .dialog import show_management_dialog
+
+    log.debug(f"Opening management dialog: menu_id={menu_id}, path={shortcuts_path}")
+    changes_saved = False
+    try:
+        changes_saved = show_management_dialog(menu_id=menu_id, shortcuts_path=shortcuts_path)
+    except Exception as e:
+        log.error(f"Error in management dialog: {e}")
+        import traceback
+        log.error(traceback.format_exc())
+    log.debug(f"Dialog returned changes_saved={changes_saved}")
+    if not changes_saved:
+        log.debug("No changes saved, skipping rebuild")
+        return False
+
+    log.debug("Changes saved, rebuilding includes")
+    result = build_includes(shortcuts_path, force=True)
+    log.debug(f"build_includes returned: {result}")
+    return True
 
 
 def clear_custom_widget(
@@ -294,8 +317,6 @@ def reset_all(shortcuts_path: str | None = None) -> bool:
     """Reset menus and views to skin defaults after confirming, by deleting the skin's userdata."""
     if not IN_KODI:
         return False
-
-    import xbmcgui
 
     if not xbmcgui.Dialog().yesno(
         xbmc.getLocalizedString(13007),
@@ -355,11 +376,9 @@ def view_select(
 
 
 def reset_views(shortcuts_path: str | None = None) -> bool:
-    """Reset all view selections to defaults after confirming."""
+    """Reset all view selections to skin defaults after confirming."""
     if not IN_KODI:
         return False
-
-    import xbmcgui
 
     if not xbmcgui.Dialog().yesno(
         xbmc.getLocalizedString(13007),
@@ -383,11 +402,9 @@ def reset_views(shortcuts_path: str | None = None) -> bool:
 
 
 def reset_menus(shortcuts_path: str | None = None) -> bool:
-    """Reset all menu selections to defaults after confirming, keeping view selections."""
+    """Reset all menu selections to skin defaults after confirming, keeping view selections."""
     if not IN_KODI:
         return False
-
-    import xbmcgui
 
     if not xbmcgui.Dialog().yesno(
         xbmc.getLocalizedString(13007),
@@ -405,6 +422,59 @@ def reset_menus(shortcuts_path: str | None = None) -> bool:
 
     if shortcuts_path is None:
         shortcuts_path = get_shortcuts_path()
+
+    build_includes(shortcuts_path, force=True)
+    return True
+
+
+def reset_single_menu(
+    menu: str, include_submenus: bool = False, shortcuts_path: str | None = None
+) -> bool:
+    """Reset one menu to skin defaults after confirming, with its submenus when asked."""
+    if not IN_KODI or not menu:
+        return False
+
+    message = LANGUAGE(32194) % menu if include_submenus else LANGUAGE(32195) % menu
+    if not xbmcgui.Dialog().yesno(xbmc.getLocalizedString(13007), message):
+        return False
+
+    from .manager import MenuManager
+
+    if not shortcuts_path:
+        shortcuts_path = get_shortcuts_path()
+
+    manager = MenuManager(shortcuts_path)
+    if include_submenus:
+        manager.reset_menu_tree(menu)
+    else:
+        manager.reset_menu(menu)
+    if not manager.save():
+        return False
+
+    build_includes(shortcuts_path, force=True)
+    return True
+
+
+def reset_submenus(shortcuts_path: str | None = None) -> bool:
+    """Reset every submenu to skin defaults after confirming."""
+    if not IN_KODI:
+        return False
+
+    if not xbmcgui.Dialog().yesno(
+        xbmc.getLocalizedString(13007),
+        LANGUAGE(32196),
+    ):
+        return False
+
+    from .manager import MenuManager
+
+    if not shortcuts_path:
+        shortcuts_path = get_shortcuts_path()
+
+    manager = MenuManager(shortcuts_path)
+    manager.reset_all_submenus()
+    if not manager.save():
+        return False
 
     build_includes(shortcuts_path, force=True)
     return True
@@ -435,33 +505,7 @@ def main() -> None:
 
     log.debug("Skin Shortcuts started")
 
-    args: dict[str, str] = {}
-    prop_names: list[str] = []
-    prop_values: list[str] = []
-
-    def _store(key: str, value: str) -> None:
-        # prop/value are repeatable and pair by order across the arg list
-        if key == "prop":
-            prop_names.append(value)
-        elif key == "value":
-            prop_values.append(value)
-        else:
-            args[key] = value
-
-    argv = sys.argv[1:]
-    if argv and ("&" in argv[0] or len(argv) == 1):
-        for key, value in parse_qsl(argv[0].lstrip("?"), keep_blank_values=True):
-            _store(key, value)
-        argv = argv[1:]
-    for arg in argv:
-        if "=" in arg:
-            key, value = arg.split("=", 1)
-            _store(key, value)
-
-    window_props = {
-        name: prop_values[i] if i < len(prop_values) else "true"
-        for i, name in enumerate(prop_names)
-    }
+    args, window_props = _parse_args(sys.argv[1:])
     home = xbmcgui.Window(10000) if IN_KODI and window_props else None
     if home is not None:
         for name, value in window_props.items():
@@ -477,8 +521,39 @@ def main() -> None:
                 home.clearProperty(name)
 
 
+def _parse_args(argv: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Parse RunScript arguments into the action's args and the window properties to set."""
+    args: dict[str, str] = {}
+    prop_names: list[str] = []
+    prop_values: list[str] = []
+
+    def _store(key: str, value: str) -> None:
+        # prop/value are repeatable and pair by order across the arg list
+        if key == "prop":
+            prop_names.append(value)
+        elif key == "value":
+            prop_values.append(value)
+        else:
+            args[key] = value
+
+    if argv and ("&" in argv[0] or len(argv) == 1):
+        for key, value in parse_qsl(argv[0].lstrip("?"), keep_blank_values=True):
+            _store(key, value)
+        argv = argv[1:]
+    for arg in argv:
+        if "=" in arg:
+            key, value = arg.split("=", 1)
+            _store(key, value)
+
+    window_props = {
+        name: prop_values[i] if i < len(prop_values) else "true"
+        for i, name in enumerate(prop_names)
+    }
+    return args, window_props
+
+
 def _dispatch(args: dict[str, str]) -> None:
-    """Dispatch the named action, building by default; skip a skin without v3 config."""
+    """Dispatch named action, default build; others stop and warn on a skin without v3 config."""
     if IN_KODI:
         for key in ("path", "output"):
             if args.get(key):
@@ -494,92 +569,49 @@ def _dispatch(args: dict[str, str]) -> None:
         if not supported:
             return
 
-    if action == "buildxml":
-        shortcuts_path = args.get("path")
-        output_path = args.get("output")
-        force = args.get("force", "").lower() == "true"
-        build_includes(shortcuts_path, output_path, force)
-    elif action == "manage":
-        shortcuts_path = args.get("path") or get_shortcuts_path()
-        from .dialog import show_management_dialog
-
-        menu_id = args.get("menu", "mainmenu")
-        log.debug(f"Opening management dialog: menu_id={menu_id}, path={shortcuts_path}")
-        changes_saved = False
-        try:
-            changes_saved = show_management_dialog(menu_id=menu_id, shortcuts_path=shortcuts_path)
-        except Exception as e:
-            log.error(f"Error in management dialog: {e}")
-            import traceback
-            log.error(traceback.format_exc())
-        log.debug(f"Dialog returned changes_saved={changes_saved}")
-        if changes_saved:
-            log.debug("Changes saved, rebuilding includes")
-            result = build_includes(shortcuts_path, force=True)
-            log.debug(f"build_includes returned: {result}")
-        else:
-            log.debug("No changes saved, skipping rebuild")
-    elif action == "resetall":
-        reset_all(args.get("path"))
-    elif action == "resetmenus":
-        reset_menus(args.get("path"))
-    elif action == "resetviews":
-        reset_views(args.get("path"))
-    elif action == "viewselect":
-        view_select(
-            content=args.get("content", ""),
-            plugin=args.get("plugin", ""),
-            shortcuts_path=args.get("path"),
-        )
-    elif action == "reset":
-        menu = args.get("menu", "")
-        if menu:
-            import xbmcgui
-            include_subs = args.get("submenus", "").lower() == "true"
-            prompt_msg = (
-                LANGUAGE(32194) % menu
-                if include_subs
-                else LANGUAGE(32195) % menu
-            )
-            if xbmcgui.Dialog().yesno(xbmc.getLocalizedString(13007), prompt_msg):
-                from .manager import MenuManager
-                shortcuts_path = args.get("path") or get_shortcuts_path()
-                manager = MenuManager(shortcuts_path)
-                if include_subs:
-                    manager.reset_menu_tree(menu)
-                else:
-                    manager.reset_menu(menu)
-                if manager.save():
-                    build_includes(shortcuts_path, force=True)
-    elif action == "resetsubmenus":
-        import xbmcgui
-        if xbmcgui.Dialog().yesno(
-            xbmc.getLocalizedString(13007),
-            LANGUAGE(32196),
-        ):
-            from .manager import MenuManager
-            shortcuts_path = args.get("path") or get_shortcuts_path()
-            manager = MenuManager(shortcuts_path)
-            manager.reset_all_submenus()
-            if manager.save():
-                build_includes(shortcuts_path, force=True)
-    elif action == "clear":
-        clear_custom_widget(
-            menu=args.get("menu", ""),
-            item=args.get("item", ""),
-            suffix=args.get("suffix", ""),
-            property_name=args.get("property", ""),
-            shortcuts_path=args.get("path"),
-        )
-    elif action == "skinstring":
-        from .skinstring import pick_widget_skinstring
-
-        shortcuts_path = args.get("path") or get_shortcuts_path()
-        pick_widget_skinstring(shortcuts_path, args)
-    elif action == "playchannel":
-        play_channel(args.get("channel", ""))
-    else:
+    handler = _ACTIONS.get(action)
+    if handler is None:
         log.warning(f"Unknown action: {action}")
+        return
+    handler(args)
+
+
+def _pick_skinstring(args: dict[str, str]) -> None:
+    """Pick a widget into skin strings, with the skin's shortcuts path when none is given."""
+    from .skinstring import pick_widget_skinstring
+
+    pick_widget_skinstring(args.get("path") or get_shortcuts_path(), args)
+
+
+_ACTIONS: dict[str, Callable[[dict[str, str]], object]] = {
+    "buildxml": lambda args: build_includes(
+        args.get("path"), args.get("output"), args.get("force", "").lower() == "true"
+    ),
+    "manage": lambda args: manage_menus(args.get("menu", "mainmenu"), args.get("path")),
+    "resetall": lambda args: reset_all(args.get("path")),
+    "resetmenus": lambda args: reset_menus(args.get("path")),
+    "resetviews": lambda args: reset_views(args.get("path")),
+    "viewselect": lambda args: view_select(
+        content=args.get("content", ""),
+        plugin=args.get("plugin", ""),
+        shortcuts_path=args.get("path"),
+    ),
+    "reset": lambda args: reset_single_menu(
+        args.get("menu", ""),
+        include_submenus=args.get("submenus", "").lower() == "true",
+        shortcuts_path=args.get("path"),
+    ),
+    "resetsubmenus": lambda args: reset_submenus(args.get("path")),
+    "clear": lambda args: clear_custom_widget(
+        menu=args.get("menu", ""),
+        item=args.get("item", ""),
+        suffix=args.get("suffix", ""),
+        property_name=args.get("property", ""),
+        shortcuts_path=args.get("path"),
+    ),
+    "skinstring": _pick_skinstring,
+    "playchannel": lambda args: play_channel(args.get("channel", "")),
+}
 
 
 if __name__ == "__main__":
