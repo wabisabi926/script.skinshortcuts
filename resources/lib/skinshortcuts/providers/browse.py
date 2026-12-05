@@ -42,11 +42,7 @@ class BrowseProvider:
     """Lists directory contents via JSON-RPC."""
 
     def __init__(self, icon_overrides: IconOverrides | None = None) -> None:
-        self._icon_overrides = icon_overrides or {}
-
-    def set_icon_overrides(self, overrides: IconOverrides) -> None:
-        """Set the override map, which the module-level singleton needs after construction."""
-        self._icon_overrides = overrides or {}
+        self._icon_overrides = icon_overrides or IconOverrides()
 
     def list_directory(
         self, path: str, include_art: bool = False
@@ -86,22 +82,7 @@ class BrowseProvider:
             if not file_path:
                 continue
 
-            icon = ""
-            if include_art:
-                art = file_info.get("art", {})
-                # art.icon is always the generic Kodi default; the fallback below is type-aware
-                icon = (
-                    art.get("poster", "")
-                    or art.get("thumb", "")
-                    or file_info.get("thumbnail", "")
-                )
-                icon = normalize_image(icon)
-            if not icon:
-                icon = self._get_icon_for_item(file_info, filetype)
-            # Overrides key on bare DefaultX.png names; real art paths match none.
-            if icon and self._icon_overrides:
-                icon = self._icon_overrides.get(icon, icon)
-
+            icon = self._item_icon(file_info, filetype, include_art)
             items.append(
                 BrowseItem(
                     label=label,
@@ -125,6 +106,25 @@ class BrowseProvider:
         "song": "DefaultAudio.png",
         "genre": "DefaultGenre.png",
     }
+
+    def _item_icon(self, file_info: dict, filetype: str, include_art: bool) -> str:
+        """Icon for a listed item: its art if asked for, else a type default, then any override."""
+        icon = ""
+        if include_art:
+            art = file_info.get("art", {})
+            # art.icon is always the generic Kodi default; the fallback below is type-aware
+            icon = (
+                art.get("poster", "")
+                or art.get("thumb", "")
+                or file_info.get("thumbnail", "")
+            )
+            icon = normalize_image(icon)
+        if not icon:
+            icon = self._get_icon_for_item(file_info, filetype)
+        # overrides key on bare DefaultX.png names; real art paths match none
+        if icon and self._icon_overrides:
+            icon = self._icon_overrides.get(icon, icon)
+        return icon
 
     def _get_icon_for_item(self, file_info: dict, filetype: str) -> str:
         """Fallback icon by media type, then filetype, then mimetype."""
@@ -166,14 +166,3 @@ class BrowseProvider:
             log.error(f"JSON-RPC exception for {method}: {e}")
 
         return None
-
-
-_provider: BrowseProvider | None = None
-
-
-def get_browse_provider() -> BrowseProvider:
-    """Get the module-level browse provider instance."""
-    global _provider
-    if _provider is None:
-        _provider = BrowseProvider()
-    return _provider

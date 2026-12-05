@@ -460,21 +460,7 @@ class MenuManager:
         """Remove menus that are not in defaults and have no parent reference."""
         default_menu_names = {m.name for m in self.config.default_menus}
 
-        referenced_menus: set[str] = set()
-        for menu in self.working.values():
-            for item in menu.items:
-                referenced_menus.add(submenu_key(menu.name, item.name))
-                for key, value in item.properties.items():
-                    if key.startswith("customWidget") and value:
-                        referenced_menus.add(value)
-
-        # {item}.N subdialog menus ("music.1") sit in neither defaults nor properties
-        for subdialog in self.config.subdialogs:
-            if subdialog.menu and "{item}" in subdialog.menu:
-                for menu in self.working.values():
-                    for item in menu.items:
-                        resolved = subdialog.menu.replace("{item}", item.name)
-                        referenced_menus.add(resolved)
+        referenced_menus = self._referenced_by_items() | self._referenced_by_subdialogs()
 
         orphaned = [
             menu_id for menu_id in self.working
@@ -484,6 +470,27 @@ class MenuManager:
         for menu_id in orphaned:
             log.debug(f"Removing orphaned menu: {menu_id}")
             del self.working[menu_id]
+
+    def _referenced_by_items(self) -> set[str]:
+        """Menus the working items reference: their submenu keys and custom widget menus."""
+        referenced: set[str] = set()
+        for menu in self.working.values():
+            for item in menu.items:
+                referenced.add(submenu_key(menu.name, item.name))
+                for key, value in item.properties.items():
+                    if key.startswith("customWidget") and value:
+                        referenced.add(value)
+        return referenced
+
+    def _referenced_by_subdialogs(self) -> set[str]:
+        """Per-item subdialog menus ("music.1"), named in neither defaults nor properties."""
+        referenced: set[str] = set()
+        for subdialog in self.config.subdialogs:
+            if subdialog.menu and "{item}" in subdialog.menu:
+                for menu in self.working.values():
+                    for item in menu.items:
+                        referenced.add(subdialog.menu.replace("{item}", item.name))
+        return referenced
 
     def _generate_userdata(self) -> UserData:
         """Generate userdata by diffing working copy against defaults; drops orphaned menus."""
@@ -507,19 +514,12 @@ class MenuManager:
         return self.config.get_default_menu(self.submenu_template(item)) if item else None
 
     def _diff_menu(self, items: list[MenuItem], default: Menu | None) -> MenuDiff | None:
-        """Generate diff for a single menu against the skin's version, None when unchanged."""
+        """Diff a menu against its skin default, every item new without one; None when unchanged."""
         diff = MenuDiff()
+        default_list = default.items if default else []
+        default_props = default.defaults.properties if default else {}
 
-        if default is None:
-            for idx, item in enumerate(items):
-                if item.is_placeholder:
-                    continue
-                item_diff = self._item_to_diff(item, is_new=True)
-                item_diff.position = idx
-                diff.items.append(item_diff)
-            return diff if diff.items else None
-
-        default_items = {item.name: item for item in default.items}
+        default_items = {item.name: item for item in default_list}
         working_items = {item.name: item for item in items if not item.is_placeholder}
 
         for name in default_items:
@@ -533,21 +533,17 @@ class MenuManager:
 
             if default_item is None:
                 item_diff = self._item_to_diff(working_item, is_new=True)
-                item_diff.position = idx
-                diff.items.append(item_diff)
             else:
                 default_idx = next(
-                    (i for i, d in enumerate(default.items) if d.name == working_item.name),
-                    None
+                    (i for i, d in enumerate(default_list) if d.name == working_item.name), None
                 )
-                position_changed = default_idx != idx
-                item_diff = self._diff_item(working_item, default_item, default.defaults.properties)
+                item_diff = self._diff_item(working_item, default_item, default_props)
+                if item_diff is None and default_idx != idx:
+                    item_diff = MenuItemDiff(name=working_item.name)
 
-                if item_diff or position_changed:
-                    if item_diff is None:
-                        item_diff = MenuItemDiff(name=working_item.name)
-                    item_diff.position = idx
-                    diff.items.append(item_diff)
+            if item_diff is not None:
+                item_diff.position = idx
+                diff.items.append(item_diff)
 
         if not diff.items and not diff.removed:
             return None

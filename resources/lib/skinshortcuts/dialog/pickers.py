@@ -18,7 +18,7 @@ except ImportError:
     IN_KODI = False
 
 
-from ..conditions import check_visible, evaluate_condition
+from ..conditions import check_visible, is_shown
 from ..constants import (
     ADDONS_SOURCE_MAP,
     MENUS_FILE,
@@ -42,7 +42,7 @@ from ..playlists import (
     save_playlist,
     unpack_multipath,
 )
-from ..providers.browse import get_browse_provider
+from ..providers.browse import BrowseProvider
 from ..providers.content import ContentProvider, library_node_type
 
 if TYPE_CHECKING:
@@ -123,23 +123,12 @@ def _group_count(
     """Rows a group will show; empty when a content element cannot be counted."""
     total = 0
     for child in getattr(item, "items", []):
-        if not check_visible(getattr(child, "visible", "")):
-            continue
-        condition = getattr(child, "condition", "")
-        if condition and not evaluate_condition(condition, item_props):
+        if not is_shown(child, item_props):
             continue
         if isinstance(child, Content):
             if content_resolver is None:
                 return ""
-            start = time.monotonic()
-            resolved = content_resolver(child)
-            _log_slow_resolve(child, len(resolved), start)
-            if child.folder:
-                # folder row is dropped when it resolves to nothing
-                if resolved or _browse_placeholder_for_content(child):
-                    total += 1
-                continue
-            total += len(resolved)
+            total += _content_row_count(child, content_resolver)
             continue
         if getattr(child, "name", "").startswith(PLACEHOLDER_PREFIX):
             continue
@@ -151,6 +140,16 @@ def _group_count(
             continue
         total += 1
     return str(total)
+
+
+def _content_row_count(content: Content, content_resolver: Callable[[Content], list]) -> int:
+    """Rows a content element adds: one for a folder that shows, else one per item."""
+    start = time.monotonic()
+    resolved = content_resolver(content)
+    _log_slow_resolve(content, len(resolved), start)
+    if content.folder:
+        return 1 if resolved or _browse_placeholder_for_content(content) else 0
+    return len(resolved)
 
 
 def stamp_picker_props(
@@ -294,34 +293,37 @@ class PickersMixin:
                 actions = self._get_shortcut_actions(shortcut)
             if actions is None:
                 return
-
-            result_label = shortcut.label
-            self.manager.set_label(self.menu_id, item.name, result_label)
-            item.label = result_label
-            picked = [Action(action=a.action, condition=a.condition) for a in actions]
-            self.manager.set_action(self.menu_id, item.name, picked)
-            item.actions = picked
-
-            if shortcut.icon:
-                self.manager.set_icon(self.menu_id, item.name, shortcut.icon)
-                item.icon = shortcut.icon
-
-            self.manager.set_visible(self.menu_id, item.name, shortcut.item_visible)
-            item.visible = shortcut.item_visible
-
-            previous_submenu = item.submenu
-            new_submenu: str | None = None
-            if shortcut.name:
-                template = self.manager.config.get_default_menu(shortcut.name)
-                if template and template.is_submenu:
-                    new_submenu = shortcut.name
-
-            if new_submenu != previous_submenu:
-                self.manager.set_submenu(self.menu_id, item.name, new_submenu)
-                item.submenu = new_submenu
-                self.manager.drop_item_submenu(self.menu_id, item.name)
-
+            self._apply_shortcut(item, shortcut, actions)
             self._refresh_selected_item()
+
+    def _apply_shortcut(self, item: MenuItem, shortcut: Shortcut, actions: list[Action]) -> None:
+        """Apply a picked shortcut's label, actions, icon, visibility and submenu to the item."""
+        if not self.manager:
+            return
+
+        self.manager.set_label(self.menu_id, item.name, shortcut.label)
+        item.label = shortcut.label
+        picked = [Action(action=a.action, condition=a.condition) for a in actions]
+        self.manager.set_action(self.menu_id, item.name, picked)
+        item.actions = picked
+
+        if shortcut.icon:
+            self.manager.set_icon(self.menu_id, item.name, shortcut.icon)
+            item.icon = shortcut.icon
+
+        self.manager.set_visible(self.menu_id, item.name, shortcut.item_visible)
+        item.visible = shortcut.item_visible
+
+        new_submenu: str | None = None
+        if shortcut.name:
+            template = self.manager.config.get_default_menu(shortcut.name)
+            if template and template.is_submenu:
+                new_submenu = shortcut.name
+
+        if new_submenu != item.submenu:
+            self.manager.set_submenu(self.menu_id, item.name, new_submenu)
+            item.submenu = new_submenu
+            self.manager.drop_item_submenu(self.menu_id, item.name)
 
     def _get_shortcut_actions(self, shortcut: Shortcut) -> list[Action] | None:
         """Get actions from shortcut, showing playlist choice dialog if applicable."""
@@ -798,31 +800,25 @@ class PickersMixin:
         visible_items = []
 
         for item in items:
+            if not isinstance(item, (Content, Input, kind.leaf, kind.group)):
+                continue
+            if not is_shown(item, item_props):
+                continue
             if isinstance(item, Content):
-                if item.condition and not evaluate_condition(item.condition, item_props):
-                    continue
-                if item.visible and not check_visible(item.visible):
-                    continue
                 if kind.resolver:
                     visible_items.extend(
                         self._expand_content(item, kind.resolver, kind, parent_label, parent_icon)
                     )
-            elif isinstance(item, (Input, kind.leaf, kind.group)):
-                if not check_visible(getattr(item, "visible", "")):
-                    continue
-                condition = getattr(item, "condition", "")
-                if condition and not evaluate_condition(condition, item_props):
-                    continue
-                if isinstance(item, kind.group) and getattr(item, "flat", False):
-                    expanded = self._filter_picker_items(
-                        item.items,
-                        item_props,
-                        kind,
-                        parent_label=getattr(item, "label", "") or parent_label,
-                        parent_icon=getattr(item, "icon", "") or parent_icon,
-                    )
-                    visible_items.extend(expanded)
-                    continue
+            elif isinstance(item, kind.group) and getattr(item, "flat", False):
+                expanded = self._filter_picker_items(
+                    item.items,
+                    item_props,
+                    kind,
+                    parent_label=getattr(item, "label", "") or parent_label,
+                    parent_icon=getattr(item, "icon", "") or parent_icon,
+                )
+                visible_items.extend(expanded)
+            else:
                 visible_items.append(item)
 
         return visible_items
@@ -901,13 +897,12 @@ class PickersMixin:
         icon: str = "",
     ) -> tuple[str, str, str] | None:
         """Browse into folders from a path until a file or the "Use this location" row is picked."""
-        browse_provider = get_browse_provider()
-        browse_provider.set_icon_overrides(self._icon_overrides())
+        overrides = self._icon_overrides()
+        browse_provider = BrowseProvider(overrides)
         current_path = path
         current_label = title
         history: list[tuple[str, str, str]] = []
 
-        overrides = self._icon_overrides()
         folder_icon = overrides.get("DefaultFolder.png", "DefaultFolder.png")
         root_icon = icon or folder_icon
         current_icon = root_icon

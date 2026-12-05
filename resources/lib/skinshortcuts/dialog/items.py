@@ -13,7 +13,7 @@ try:
 except ImportError:
     IN_KODI = False
 
-from ..conditions import evaluate_condition, suffix_condition
+from ..conditions import evaluate_condition, is_shown, suffix_condition
 from ..constants import WIDGETS_FILE
 from ..localize import LANGUAGE, number_label, resolve_label
 from ..models.background import BrowseSource
@@ -72,6 +72,21 @@ def _browse_for_file(browse_type: int, title: str, start: str = "") -> str:
     """Browse for a file, unwrapping the image:// form Kodi's image browser returns."""
     result = xbmcgui.Dialog().browse(browse_type, title, "files", defaultt=start)
     return normalize_image(result) if isinstance(result, str) else ""
+
+
+def _source_rows(sources: list[IconSource | BrowseSource]) -> list[xbmcgui.ListItem]:
+    """ListItems the select dialog shows for browse sources."""
+    listitems = []
+    for source in sources:
+        label = resolve_label(source.label) if source.label else source.path
+        listitem = xbmcgui.ListItem(label, offscreen=True)
+        if source.icon:
+            listitem.setArt({"icon": source.icon})
+        row_path = "" if source.path.lower() == "browse" else source.path
+        listitem.setProperty("path", row_path)
+        listitem.setProperty("name", label)
+        listitems.append(listitem)
+    return listitems
 
 
 class ItemsMixin:
@@ -169,23 +184,7 @@ class ItemsMixin:
         if not isinstance(widget, Widget):
             raise TypeError("Expected Widget instance")
 
-        properties: dict[str, str] = {}
-        if widget.path:
-            properties["widgetPath"] = widget.path
-        if widget.type:
-            properties["widgetType"] = widget.type
-        if widget.target:
-            properties["widgetTarget"] = widget.target
-        if widget.limit:
-            properties["widgetLimit"] = str(widget.limit)
-        if widget.sort_by:
-            properties["widgetSortBy"] = widget.sort_by
-        if widget.sort_order:
-            properties["widgetSortOrder"] = widget.sort_order
-        if widget.source:
-            properties["widgetSource"] = widget.source
-        if widget.label:
-            properties["widgetLabel"] = widget.label
+        properties = {k: v for k, v in widget.item_properties().items() if v}
         if self.property_schema:
             properties = {self.property_schema.declared_name(k): v for k, v in properties.items()}
 
@@ -419,17 +418,10 @@ class ItemsMixin:
         item_properties: dict[str, str] | None = None,
         default_path: str = "",
     ) -> str | None:
-        """Browse for a file using configured sources."""
+        """Browse for a file from sources whose conditions hold, else directly; None on cancel."""
         props = item_properties or {}
 
-        visible_sources = []
-        for source in sources:
-            if source.condition and not evaluate_condition(source.condition, props):
-                continue
-            visible = getattr(source, "visible", "")
-            if visible and not xbmc.getCondVisibility(visible):
-                continue
-            visible_sources.append(source)
+        visible_sources = [source for source in sources if is_shown(source, props)]
 
         if not visible_sources:
             if default_path:
@@ -438,17 +430,7 @@ class ItemsMixin:
             return _browse_for_file(browse_type, title) or None
 
         while True:
-            listitems = []
-            for source in visible_sources:
-                label = resolve_label(source.label) if source.label else source.path
-                listitem = xbmcgui.ListItem(label, offscreen=True)
-                if source.icon:
-                    listitem.setArt({"icon": source.icon})
-                row_path = "" if source.path.lower() == "browse" else source.path
-                listitem.setProperty("path", row_path)
-                listitem.setProperty("name", label)
-                listitems.append(listitem)
-
+            listitems = _source_rows(visible_sources)
             selected = picker_select("browse", title, listitems, useDetails=True)
 
             if selected == -1:
@@ -534,32 +516,17 @@ class ItemsMixin:
         related: Mapping[str, str | None] | None = None,
         apply_suffix: bool = True,
     ) -> None:
-        """Set an item property in the manager and on the local item, under its declared name."""
+        """Set an item property and related ones in manager and item, under declared names."""
         if not self.manager:
             return
 
         schema = self.property_schema
-        prop_name = self._suffixed_name(name) if apply_suffix else name
-        if schema:
-            prop_name = schema.declared_name(prop_name)
-
-        self.manager.set_custom_property(self.menu_id, item.name, prop_name, value)
-        if value:
-            item.properties[prop_name] = value
-        else:
-            if prop_name in item.properties:
+        for prop, prop_value in [(name, value), *(related.items() if related else [])]:
+            prop_name = self._suffixed_name(prop) if apply_suffix else prop
+            if schema:
+                prop_name = schema.declared_name(prop_name)
+            self.manager.set_custom_property(self.menu_id, item.name, prop_name, prop_value)
+            if prop_value:
+                item.properties[prop_name] = prop_value
+            elif prop_name in item.properties:
                 del item.properties[prop_name]
-
-        if related:
-            for rel_name, rel_value in related.items():
-                rel_prop_name = self._suffixed_name(rel_name) if apply_suffix else rel_name
-                if schema:
-                    rel_prop_name = schema.declared_name(rel_prop_name)
-                self.manager.set_custom_property(
-                    self.menu_id, item.name, rel_prop_name, rel_value
-                )
-                if rel_value:
-                    item.properties[rel_prop_name] = rel_value
-                else:
-                    if rel_prop_name in item.properties:
-                        del item.properties[rel_prop_name]

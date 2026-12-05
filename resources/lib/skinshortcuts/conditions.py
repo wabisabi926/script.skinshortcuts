@@ -101,19 +101,12 @@ def expand_compact_or(condition: str) -> str:
         if is_negated:
             and_part = and_part[1:].strip()
 
+        prefix = "!" if is_negated else ""
         if _is_wrapped_in_brackets(and_part):
             inner = and_part[1:-1].strip()
-            expanded_inner = _expand_or_segment(inner)
-            if is_negated:
-                result_parts.append(f"![{expanded_inner}]")
-            else:
-                result_parts.append(f"[{expanded_inner}]")
+            result_parts.append(f"{prefix}[{_expand_or_segment(inner)}]")
         else:
-            expanded = _expand_or_segment(and_part)
-            if is_negated:
-                result_parts.append(f"!{expanded}")
-            else:
-                result_parts.append(expanded)
+            result_parts.append(f"{prefix}{_expand_or_segment(and_part)}")
 
     return " + ".join(result_parts)
 
@@ -253,32 +246,25 @@ def _matches(actual: str, value: str) -> bool:
 
 
 def _evaluate_single(condition: str, properties: dict[str, str]) -> bool:
-    """Evaluate a single condition (property=value or property~value)."""
+    """Evaluate a single condition, a leading ! negating it."""
     condition = condition.strip()
-
-    negated = False
     if condition.startswith("!"):
-        negated = True
-        condition = condition[1:].strip()
+        return not _evaluate_term(condition[1:].strip(), properties)
+    return _evaluate_term(condition, properties)
 
+
+def _evaluate_term(condition: str, properties: dict[str, str]) -> bool:
+    """Evaluate one comparison, EMPTY, IN, bracketed group, literal boolean or presence check."""
     if _is_wrapped_in_brackets(condition):
-        result = _evaluate_expanded(condition[1:-1], properties)
-        return not result if negated else result
+        return _evaluate_expanded(condition[1:-1], properties)
 
     if condition.endswith(" EMPTY"):
-        prop_name = condition[:-6].strip()
-        actual = lookup(prop_name, properties) or ""
-        result = actual == ""
-        return not result if negated else result
+        return (lookup(condition[:-6].strip(), properties) or "") == ""
 
     if " IN " in condition:
         prop_name, values_str = condition.split(" IN ", 1)
-        prop_name = prop_name.strip()
-        values_str = values_str.strip()
-        actual = lookup(prop_name, properties) or ""
-        values = [v.strip() for v in values_str.split(",")]
-        result = any(_matches(actual, v) for v in values)
-        return not result if negated else result
+        actual = lookup(prop_name.strip(), properties) or ""
+        return any(_matches(actual, v.strip()) for v in values_str.strip().split(","))
 
     operator = _OPERATOR_PATTERN.search(condition)
     if operator:
@@ -286,28 +272,21 @@ def _evaluate_single(condition: str, properties: dict[str, str]) -> bool:
         value = condition[operator.end() :].strip()
         actual = lookup(prop_name, properties)
         if operator.group() == "~":
-            result = value in (actual or "")
-        elif actual is not None:
-            result = _matches(actual, value)
-        elif prop_name.lower() in ("true", "false"):
-            # Literal boolean comparison (e.g., from $IF after $PROPERTY substitution)
-            result = _matches(prop_name, value)
-        else:
-            result = _matches("", value)
-        return not result if negated else result
+            return value in (actual or "")
+        if actual is not None:
+            return _matches(actual, value)
+        if prop_name.lower() in ("true", "false"):
+            # $IF after $PROPERTY substitution leaves a literal boolean as the name
+            return _matches(prop_name, value)
+        return _matches("", value)
 
-    # Literal boolean value (e.g., from $PROPERTY substitution)
     if condition.lower() in ("true", "false"):
-        result = condition.lower() == "true"
-        return not result if negated else result
+        return condition.lower() == "true"
 
-    # Property name only: truthy if non-empty (but "false" string is falsy)
     val = lookup(condition, properties) or ""
     if val.lower() in ("true", "false"):
-        result = val.lower() == "true"
-    else:
-        result = bool(val)
-    return not result if negated else result
+        return val.lower() == "true"
+    return bool(val)
 
 
 def check_visible(condition: str) -> bool:
@@ -315,6 +294,13 @@ def check_visible(condition: str) -> bool:
     if not condition or not IN_KODI:
         return True
     return xbmc.getCondVisibility(condition)
+
+
+def is_shown(entry: object, properties: dict[str, str]) -> bool:
+    """Whether an entry's property condition and Kodi visibility condition both hold."""
+    if not evaluate_condition(getattr(entry, "condition", ""), properties):
+        return False
+    return check_visible(getattr(entry, "visible", ""))
 
 
 def suffix_property(name: str, suffix: str) -> str:

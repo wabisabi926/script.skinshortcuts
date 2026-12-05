@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ..models.template import (
         ItemsDefinition,
         Preset,
+        PresetGroupChild,
         PresetGroupReference,
         PresetReference,
         PropertyGroup,
@@ -63,6 +64,16 @@ def _replace_marker(
     if tail and replacements:
         last = replacements[-1]
         last.tail = (last.tail or "") + tail
+
+
+def _slot_suffixes_in_use(item: MenuItem) -> set[str]:
+    """Slot suffixes the item's properties use, plus the bare one."""
+    suffixes = {""}
+    for prop_name in item.properties:
+        _, dot, slot = prop_name.rpartition(".")
+        if dot and slot.isdigit():
+            suffixes.add(f".{slot}")
+    return suffixes
 
 
 class TemplateBuilder:
@@ -207,7 +218,7 @@ class TemplateBuilder:
             if not submenu:
                 continue
 
-            context = self._build_submenu_level_context(item, idx, submenu)
+            context = self._build_submenu_level_context(item, idx, main_menu, submenu)
             self._apply_submenu_transforms(submenu_tpl, context, item)
             self._emit_submenu_controls(submenu_tpl, context, submenu, include_elem, item)
 
@@ -241,20 +252,13 @@ class TemplateBuilder:
         self,
         item: MenuItem,
         index: int,
+        main_menu: Menu,
         submenu: Menu,
     ) -> dict[str, str]:
-        """Build context for a level-based submenu template."""
-        context: dict[str, str] = {**item.properties}
-        context["name"] = item.name
-        context["label"] = item.label
-        context["index"] = str(index)
+        """Build a level-based submenu template's context, the main item over its menu defaults."""
+        context = self._base_context(item, index, main_menu)
         context["menu"] = submenu.name
-        context["icon"] = item.icon
-        context["action"] = item.action
-        context["path"] = extract_path_from_action(item.action) if item.action else ""
         context["submenu"] = item.submenu or ""
-        if "submenuVisibility" not in context:
-            context["submenuVisibility"] = item.name
         self._apply_fallbacks(item, context)
         return context
 
@@ -264,24 +268,18 @@ class TemplateBuilder:
         context: dict[str, str],
         parent_item: MenuItem | None = None,
     ) -> None:
-        """Apply a submenu template's property and var transforms; $PARENT[] reads the main item."""
-        parent_context = dict(context)
-
+        """Apply a submenu template's property and var transforms, resolving $PROPERTY[] inside."""
         resolved_props: set[str] = set()
         for prop in submenu_tpl.properties:
             if prop.name in resolved_props:
                 continue
-            if prop.condition and not evaluate_condition(
-                self._expand_expressions(prop.condition), context
-            ):
+            if prop.condition and not self._eval_condition(prop.condition, parent_item, context):
                 continue
             resolved_props.add(prop.name)
             if prop.from_source:
                 value = lookup(prop.from_source, context) or ""
             elif prop.value:
-                value = prop.value
-                if "$PARENT[" in value and parent_item is not None:
-                    value = self._substitute_parent_refs(value, parent_context, parent_item)
+                value = self._substitute_property_refs(prop.value, parent_item, context)
             else:
                 value = ""
             if value:
@@ -289,13 +287,10 @@ class TemplateBuilder:
 
         for var in submenu_tpl.vars:
             for val in var.values:
-                if val.condition:
-                    if evaluate_condition(self._expand_expressions(val.condition), context):
-                        context[var.name] = val.value
-                        break
-                else:
-                    context[var.name] = val.value
-                    break
+                if val.condition and not self._eval_condition(val.condition, parent_item, context):
+                    continue
+                context[var.name] = self._substitute_property_refs(val.value, parent_item, context)
+                break
 
     def _process_submenu_controls(
         self,
@@ -304,18 +299,9 @@ class TemplateBuilder:
         menu: Menu,
         parent_item: MenuItem | None = None,
     ) -> ET.Element | None:
-        """Process controls from a submenu template, expanding each insert into its items."""
+        """Process controls from a submenu template, expanding inserts; warns on an unknown one."""
         result = copy.deepcopy(elem)
-
-        if result.text:
-            result.text = self._substitute_submenu_text(result.text, context)
-        if result.tail:
-            result.tail = self._substitute_submenu_text(result.tail, context)
-
-        for attr_name, attr_value in list(result.attrib.items()):
-            if attr_name.startswith("_"):
-                continue
-            result.set(attr_name, self._substitute_submenu_text(attr_value, context))
+        self._substitute_submenu_element(result, context)
         self._handle_include_substitution(result)
 
         insert_attr = result.get("_skinshortcuts_insert")
@@ -323,10 +309,12 @@ class TemplateBuilder:
             insert_name = insert_attr or result.get("insert", "")
             if insert_name:
                 items_def = self.schema.get_items_template(insert_name)
-                if items_def:
-                    container = ET.Element("_container")
-                    self._expand_submenu_items(items_def, menu, container, context, parent_item)
-                    return container
+                if not items_def:
+                    self._warn_missing_insert(insert_name)
+                    return None
+                container = ET.Element("_container")
+                self._expand_submenu_items(items_def, menu, container, context, parent_item)
+                return container
             return None
 
         for child in list(result):
@@ -337,22 +325,25 @@ class TemplateBuilder:
 
         return result
 
+    def _substitute_submenu_element(self, elem: ET.Element, context: dict[str, str]) -> None:
+        """Substitute a submenu element's text, tail and attribute values, not its children."""
+        if elem.text:
+            elem.text = self._substitute_submenu_text(elem.text, context)
+        if elem.tail:
+            elem.tail = self._substitute_submenu_text(elem.tail, context)
+        for attr_name, attr_value in list(elem.attrib.items()):
+            if not attr_name.startswith("_"):
+                elem.set(attr_name, self._substitute_submenu_text(attr_value, context))
+
     def _substitute_submenu_text(self, text: str, context: dict[str, str]) -> str:
-        """Substitute $PROPERTY[...] and $EXP[...] in submenu template text."""
+        """Substitute $EXP, $PROPERTY then $MATH in submenu template text."""
         def replace_property(m: re.Match[str]) -> str:
             return lookup(m.group(1), context) or ""
 
-        def replace_exp(m: re.Match[str]) -> str:
-            exp_name = m.group(1)
-            expr = self.schema.get_expression(exp_name)
-            if expr:
-                return expr.value
-            return m.group(0)
-
+        if "$EXP[" in text:
+            text = self._strip_nosuffix_markers(self._expand_expressions(text))
         text = _PROPERTY_PATTERN.sub(replace_property, text)
-        text = _EXP_PATTERN.sub(replace_exp, text)
-        text = process_math_expressions(text, context)
-        return text
+        return process_math_expressions(text, context)
 
     def _expand_submenu_items(
         self,
@@ -562,7 +553,6 @@ class TemplateBuilder:
         context["idprefix"] = output.id_prefix
         context["id"] = f"{output.id_prefix}{idx}" if output.id_prefix else str(idx)
         context["suffix"] = output.suffix or ""
-        context["submenuVisibility"] = item.name
 
         self._apply_fallbacks(item, context)
 
@@ -643,7 +633,7 @@ class TemplateBuilder:
         item: MenuItem,
         context: dict[str, str],
     ) -> None:
-        """Expand <value iterate="..." as="..."> into one <value> per slot, suffixing inner refs."""
+        """Expand <value iterate> to a <value> per slot, suffixing inner refs; warns without as."""
         new_children: list[ET.Element] = []
         for child in list(var_elem):
             if child.tag != "value" or "iterate" not in child.attrib:
@@ -653,9 +643,12 @@ class TemplateBuilder:
             iterate_expr = child.attrib.pop("iterate")
             as_name = child.attrib.pop("as", "")
             if not as_name:
-                log.warning(
-                    f"<value iterate='{iterate_expr}'> is missing required 'as' "
-                    "attribute; emitting value without iteration"
+                notify(
+                    "Template Error",
+                    f"'{iterate_expr}' iterate has no as attribute",
+                    f'templates.xml: <value iterate="{iterate_expr}"> has no as attribute; the '
+                    "value is built once, without iterating; name the loop, for example "
+                    f'<value iterate="{iterate_expr}" as="slot">',
                 )
                 new_children.append(child)
                 continue
@@ -663,15 +656,10 @@ class TemplateBuilder:
             resolved = self._substitute_property_refs(iterate_expr, item, context).strip()
             suffixes = self._resolve_iterate_suffixes(resolved, item)
 
-            for idx, suffix in enumerate(suffixes, start=1):
-                expanded = copy.deepcopy(child)
-                if expanded.text:
-                    expanded.text = self._apply_iterate_to_text(expanded.text, suffix, idx, as_name)
-                if "condition" in expanded.attrib:
-                    expanded.attrib["condition"] = self._apply_iterate_to_text(
-                        expanded.attrib["condition"], suffix, idx, as_name
-                    )
-                new_children.append(expanded)
+            new_children.extend(
+                self._expand_iterate_slot(child, suffix, idx, as_name)
+                for idx, suffix in enumerate(suffixes, start=1)
+            )
 
         for old in list(var_elem):
             var_elem.remove(old)
@@ -684,6 +672,20 @@ class TemplateBuilder:
         if expr.isdecimal():
             return [f".{i}" if i > 1 else "" for i in range(1, int(expr) + 1)]
         return slot_suffixes(expr, item.properties)
+
+    @classmethod
+    def _expand_iterate_slot(
+        cls, value: ET.Element, suffix: str, index: int, as_name: str
+    ) -> ET.Element:
+        """Expand one iterate slot of a <value>, a copy with its text and condition filled."""
+        expanded = copy.deepcopy(value)
+        if expanded.text:
+            expanded.text = cls._apply_iterate_to_text(expanded.text, suffix, index, as_name)
+        if "condition" in expanded.attrib:
+            expanded.attrib["condition"] = cls._apply_iterate_to_text(
+                expanded.attrib["condition"], suffix, index, as_name
+            )
+        return expanded
 
     @staticmethod
     def _apply_iterate_to_text(text: str, suffix: str, index: int, as_name: str) -> str:
@@ -860,13 +862,14 @@ class TemplateBuilder:
     def _substitute_property_refs(
         self,
         text: str,
-        item: MenuItem,
+        item: MenuItem | None,
         context: dict[str, str],
     ) -> str:
-        """Substitute $PROPERTY[...] from the context, then the item's own properties."""
+        """Substitute $PROPERTY[...] from resolved properties, then a menu item's own, if any."""
+        own = item.properties if item else {}
 
         def replace_property(match: re.Match) -> str:
-            return lookup(match.group(1), context, item.properties) or ""
+            return lookup(match.group(1), context, own) or ""
 
         return _PROPERTY_PATTERN.sub(replace_property, text)
 
@@ -874,9 +877,11 @@ class TemplateBuilder:
         self,
         text: str,
         parent_context: dict[str, str] | None,
-        parent_item: MenuItem,
+        parent_item: MenuItem | None,
     ) -> str:
-        """Substitute $PARENT[...] from the parent's context, then the parent item."""
+        """Substitute $PARENT[...] from parent's context, then parent item; skipped without one."""
+        if parent_item is None:
+            return text
 
         def replace_parent(match: re.Match) -> str:
             name = match.group(1)
@@ -950,12 +955,9 @@ class TemplateBuilder:
 
         suffix = override_suffix if override_suffix else ref.suffix
 
-        for row in preset.rows:
-            if self._condition_holds(row.condition, item, context, suffix):
-                for attr_name, attr_value in row.values.items():
-                    if attr_name not in context:
-                        self._set_template_value(context, attr_name, attr_value)
-                return
+        values = self._get_preset_values(preset, item, context, suffix)
+        if values:
+            self._set_missing_values(context, values)
 
     def _apply_preset_group(
         self,
@@ -964,7 +966,7 @@ class TemplateBuilder:
         context: dict[str, str],
         override_suffix: str = "",
     ) -> None:
-        """Apply a presetGroup, children evaluated in document order with first match winning."""
+        """Apply a presetGroup to unset properties: first matching child with values wins."""
         group = self.schema.get_preset_group(ref.name)
         if not group:
             return
@@ -974,21 +976,25 @@ class TemplateBuilder:
         for child in group.children:
             if not self._condition_holds(child.condition, item, context, suffix):
                 continue
-
-            if child.preset_name:
-                preset = self.schema.get_preset(child.preset_name)
-                if preset:
-                    values = self._get_preset_values(preset, item, context, suffix)
-                    if values:
-                        for attr_name, attr_value in values.items():
-                            if attr_name not in context:
-                                self._set_template_value(context, attr_name, attr_value)
-                        return
-            elif child.values:
-                for attr_name, attr_value in child.values.items():
-                    if attr_name not in context:
-                        self._set_template_value(context, attr_name, attr_value)
+            values = self._preset_child_values(child, item, context, suffix)
+            if values:
+                self._set_missing_values(context, values)
                 return
+
+    def _preset_child_values(
+        self, child: PresetGroupChild, item: MenuItem, context: dict[str, str], suffix: str
+    ) -> dict[str, str] | None:
+        """Values a presetGroup child sets: its own, or its named preset's first matching row."""
+        if not child.preset_name:
+            return child.values
+        preset = self.schema.get_preset(child.preset_name)
+        return self._get_preset_values(preset, item, context, suffix) if preset else None
+
+    def _set_missing_values(self, context: dict[str, str], values: dict[str, str]) -> None:
+        """Set each template value whose name the context does not hold yet."""
+        for name, value in values.items():
+            if name not in context:
+                self._set_template_value(context, name, value)
 
     def _set_template_value(self, context: dict[str, str], name: str, value: str) -> None:
         """Set a template-computed property, also under the output's suffix for its conditions."""
@@ -1015,17 +1021,11 @@ class TemplateBuilder:
         item: MenuItem,
         context: dict[str, str],
     ) -> None:
-        """Apply property fallbacks for missing properties, suffixed conditions included."""
+        """Apply property fallbacks for missing properties, per slot suffix the item uses."""
         if not self.property_schema:
             return
 
-        suffixes_in_use = {""}
-        for prop_name in item.properties:
-            if "." in prop_name:
-                parts = prop_name.rsplit(".", 1)
-                if parts[1].isdigit():
-                    suffixes_in_use.add(f".{parts[1]}")
-
+        suffixes_in_use = _slot_suffixes_in_use(item)
         for prop_name, fallback in self.property_schema.fallbacks.items():
             for suffix in suffixes_in_use:
                 suffixed_prop = f"{prop_name}{suffix}" if suffix else prop_name
@@ -1140,14 +1140,14 @@ class TemplateBuilder:
     def _eval_condition(
         self,
         condition: str,
-        item: MenuItem,
+        item: MenuItem | None,
         context: dict[str, str],
     ) -> bool:
-        """Evaluate a condition against a menu item."""
+        """Evaluate a condition against resolved properties over a menu item's own, if any."""
         condition = self._expand_expressions(condition)
         condition = self._strip_nosuffix_markers(condition)
 
-        properties = {**item.properties, **context}
+        properties = {**(item.properties if item else {}), **context}
 
         return evaluate_condition(condition, properties)
 
@@ -1242,31 +1242,36 @@ class TemplateBuilder:
             elem.set("_skinshortcuts_onclick", "true")
             elem.text = ""
 
-        include_name = elem.get("include")
-        if include_name:
-            condition = elem.get("condition", "")
-            if not self._condition_holds(condition, item, context, context["suffix"]):
-                elem.set("_skinshortcuts_remove", "true")
-                for attr in ("include", "condition", "wrap"):
-                    elem.attrib.pop(attr, None)
-                return True
-            include_def = self.schema.get_include(include_name)
-            if include_def is None:
-                self._warn_missing_include(include_name)
-                elem.set("_skinshortcuts_remove", "true")
-                return True
-            if include_def.controls is not None:
-                elem.set("_skinshortcuts_include", include_name)
-                if get_bool(elem, "wrap"):
-                    elem.set("_skinshortcuts_wrap", "true")
-                for attr in ("include", "condition", "wrap"):
-                    elem.attrib.pop(attr, None)
+        if elem.get("include") and self._mark_include(elem, context, item):
+            return True
 
         insert_name = elem.get("insert")
         if insert_name:
             elem.set("_skinshortcuts_insert", insert_name)
             elem.attrib.pop("insert", None)
             return True
+        return False
+
+    def _mark_include(self, elem: ET.Element, context: dict[str, str], item: MenuItem) -> bool:
+        """Mark include marker to expand; True when condition or unknown name (warned) drops it."""
+        include_name = elem.get("include", "")
+        condition = elem.get("condition", "")
+        if not self._condition_holds(condition, item, context, context["suffix"]):
+            elem.set("_skinshortcuts_remove", "true")
+            for attr in ("include", "condition", "wrap"):
+                elem.attrib.pop(attr, None)
+            return True
+        include_def = self.schema.get_include(include_name)
+        if include_def is None:
+            self._warn_missing_include(include_name)
+            elem.set("_skinshortcuts_remove", "true")
+            return True
+        if include_def.controls is not None:
+            elem.set("_skinshortcuts_include", include_name)
+            if get_bool(elem, "wrap"):
+                elem.set("_skinshortcuts_wrap", "true")
+            for attr in ("include", "condition", "wrap"):
+                elem.attrib.pop(attr, None)
         return False
 
     def _handle_include_substitution(self, elem: ET.Element) -> None:
@@ -1440,32 +1445,30 @@ class TemplateBuilder:
         parent_context: dict[str, str] | None = None,
         parent_item: MenuItem | None = None,
     ) -> None:
-        """Apply property transformations from an ItemsDefinition."""
+        """Apply items template's property, var, preset and group transforms, $PARENT[] resolved."""
         resolved_props: set[str] = set()
         for prop in items_def.properties:
             if prop.name in resolved_props:
                 continue
             value = self._resolve_property(prop, sub_item, sub_context, "")
             if value is not None:
-                if "$PARENT[" in value and parent_item is not None:
-                    value = self._substitute_parent_refs(value, parent_context, parent_item)
+                value = self._substitute_parent_refs(value, parent_context, parent_item)
                 sub_context[prop.name] = value
                 resolved_props.add(prop.name)
 
         for var in items_def.vars:
             value = self._resolve_var(var, sub_item, sub_context, "")
             if value is not None:
-                if "$PARENT[" in value and parent_item is not None:
-                    value = self._substitute_parent_refs(value, parent_context, parent_item)
-                sub_context[var.name] = value
+                sub_context[var.name] = self._substitute_parent_refs(
+                    value, parent_context, parent_item
+                )
 
         for ref in items_def.preset_refs:
-            if ref.condition and not self._eval_condition(ref.condition, sub_item, sub_context):
-                continue
-            self._apply_preset(ref, sub_item, sub_context, "")
+            if self._condition_holds(ref.condition, sub_item, sub_context):
+                self._apply_preset(ref, sub_item, sub_context, "")
 
         for ref in items_def.property_groups:
-            if ref.condition and not self._eval_condition(ref.condition, sub_item, sub_context):
+            if not self._condition_holds(ref.condition, sub_item, sub_context):
                 continue
             group = self.schema.get_property_group(ref.name)
             if group:
@@ -1495,6 +1498,8 @@ class TemplateBuilder:
         context["visible"] = item.visible
         context["action"] = item.action
         context["path"] = extract_path_from_action(item.action) if item.action else ""
+        if lookup("submenuVisibility", context) is None:
+            context["submenuVisibility"] = item.name
         return context
 
     def _process_items_element(

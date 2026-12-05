@@ -34,6 +34,7 @@ Enable either, reproduce the problem, then read the log.
 | View Error: '\<name>' lists undefined view '\<id>' | A content rule's `<views>` lists an id no `<view>` defines; that id is skipped | Use a defined view id |
 | Override Error: '\<action>' has no action | An `<action replace="...">` in the `menus.xml` overrides has no text; it is skipped | Write the new action as its text |
 | Override Error: '\<icon>' has no icon / has a relative path | An `<icon>` in `<overrides><icons>` has no path, or a relative path while `<icons>` has no `<source>`; it is skipped | Write the icon path, add `<source>`, or use a full path |
+| Override Error: '\<source>' has no icons | `<overrides><icons>` has a `<source>` and no `<icon>` entries; nothing is replaced | List each icon to replace as `<icon replace="DefaultX.png">file.png</icon>` |
 | View Error: '\<name>' lists no defined view | No id in a content rule's `<views>` is a defined view; the rule is skipped | List the ids of defined views |
 | View Error: '\<name>' library view / plugin view not defined | A content rule's `library` or `plugin` default is not a defined view; a bad `library` skips the rule, a bad `plugin` is ignored | Use a defined view id |
 | Shortcut / Widget / Background Group Error: '\<name>' missing label | A group has a name but no `label`, required unless the group is `flat` | Add `label="..."`, or mark it `flat="true"` |
@@ -41,13 +42,15 @@ Enable either, reproduce the problem, then read the log.
 | Background Error: '\<group>' uses \<content> | backgrounds.xml has a `<content>` element, in a group or at the root (named `backgrounds`); it is skipped | Use a playlist or browse background with `<source>` instead |
 | Property Button Error: '\<name>' not defined | A `<button>` in `properties.xml` points at a property that has no `<property>` definition | Define the property, or correct the button's `property` attribute |
 | Submenu Template Error: menu '\<name>' not found | A submenu template references a named menu that isn't defined | Correct the name, or define that menu in `menus.xml` |
-| Template Error: raw template '\<name>' has \<variables> / \<variableGroup> / \<skinshortcuts include> | A `build="true"` template declares `<variables>`, a `<variableGroup>` reference or a `<skinshortcuts include>` marker, which raw templates do not build | Move variables to a menu template; use a Kodi `<include>` in place of the marker |
+| Template Error: raw template '\<name>' has \<variables> / \<variableGroup> / \<marker> | A `build="true"` template declares `<variables>`, a `<variableGroup>` reference, or a `<skinshortcuts>` include, insert or onclick marker, which raw templates do not build | Move variables and inserts to a menu template; write a Kodi `<include>` or the `<onclick>` elements directly |
 | Include Error: '\<name>' not defined | A `<skinshortcuts include="...">` names an include that isn't in `<includes>` | Define the include, or correct the name (the log suggests a close match) |
+| Template Error: '\<value>' iterate has no as attribute | A `<value iterate="...">` has no `as` attribute, so the value is built once without iterating | Name the loop, for example `<value iterate="widgetPath" as="slot">` |
 | Template Error: menu '\<name>' has no container | A visibility marker, or a `build="true"` template with `menu=`, reads a menu without `container` | Add `container="<list id>"` to that `<menu>` in `menus.xml` |
-| Submenu Template Error: '\<name>' uses \<feature> | A submenu template contains an element, a `$IF`/`$PARENT` reference or a `<skinshortcuts include>` it does not build | Use what [Supported Content](templates.md#supported-content) lists, or move it to a menu template |
+| Submenu Template Error: '\<name>' uses \<feature> | A submenu template contains an element, a `$IF`/`$PARENT` reference or a `<skinshortcuts>` marker other than `insert`, which it does not build | Use what [Supported Content](templates.md#supported-content) lists, or move it to a menu template |
 | Submenu Template Error: '\<name>' variableGroups are not built | An items template with `<variableGroup>` references is inserted by a submenu template, which builds no variables | Insert it from a menu template |
 | Submenu Template Error: '\<name>' condition has no item to test | An items template with a `<condition>` is inserted by a named `<submenu>`, which has no parent item; the condition is ignored | Insert it from a level-based submenu template or a menu template |
 | Items Template Error: '\<name>' not defined | A `<skinshortcuts insert="...">` references an items template that doesn't exist | Define the items template, or correct the insert name |
+| Items Template Error: '\<name>' has \<marker> | An items template contains a `<skinshortcuts>` marker; items templates build none | Write the Kodi `<include>`, `<onclick>` or `<visible>` elements directly, and insert items templates from a menu template |
 | Items Template Error: '\<name>' uses suffix= | A `<preset>`, `<propertyGroup>` or `<variableGroup>` inside `<template items="...">` has `suffix=`, which is ignored there since submenu items have no slots | Remove `suffix=` |
 | Expression / Include / Variable Group Error: '\<name>' is circular | A `$EXP`, `<skinshortcuts include>` or `<variableGroup>` reaches itself through other references; the log lists the loop | Remove one reference in the loop |
 | Expression Error: $MATH failed | A `$MATH[...]` expression has invalid syntax or divides by zero | Fix the expression shown in the log line, checking operators and parentheses |
@@ -61,9 +64,10 @@ Enable either, reproduce the problem, then read the log.
 
 ## Renamed names
 
-A log line saying an element "uses a deprecated attribute" points at an attribute that was renamed. The old name still works for now; a later version stops reading it.
+A log line saying an element "uses a deprecated attribute" or "uses a deprecated placeholder" points at a name that was renamed. The old name still works for now; a later version stops reading it.
 
 | Old name | New name |
 |---|---|
 | `template_only` | `templateOnly` |
 | `title` on a properties.xml `<button>` | `heading` |
+| `{menuitem}` in a widgets.xml `<path>` | `{item}` |

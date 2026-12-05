@@ -316,7 +316,7 @@ def _parse_overrides(root) -> list[Override]:
 
 
 def _parse_icon_overrides(root) -> IconOverrides:
-    """Parse icon overrides from <overrides><icons>; its source is opt-in, not the root <icons>."""
+    """Parse icon overrides from <overrides><icons>, reporting unusable entries or a lone source."""
     overrides_elem = root.find("overrides")
     if overrides_elem is None:
         return IconOverrides()
@@ -327,12 +327,20 @@ def _parse_icon_overrides(root) -> IconOverrides:
 
     source_elem = icons_elem.find("source")
     source = (source_elem.text or "").strip() if source_elem is not None else ""
+    icon_elems = icons_elem.findall("icon")
+    if source and not icon_elems:
+        notify(
+            "Override Error",
+            f"'{source}' has no icons",
+            f"menus.xml: <overrides><icons> has <source>{source}</source> and no <icon> entries; "
+            'source ignored; list each icon as <icon replace="DefaultX.png">file.png</icon>',
+        )
     # an expression carries its own trailing slash, its value is unknown here
     if source and not source.endswith("/") and not source.startswith("$"):
         source += "/"
 
-    explicit: dict[str, str] = {}
-    for icon_elem in icons_elem.findall("icon"):
+    replacements: dict[str, str] = {}
+    for icon_elem in icon_elems:
         replace = get_attr(icon_elem, "replace")
         value = (icon_elem.text or "").strip()
         if not replace:
@@ -346,9 +354,9 @@ def _parse_icon_overrides(root) -> IconOverrides:
                 f"menus.xml: {written} has no path; icon skipped; write the icon path as its text",
             )
         elif "://" in value or value.startswith("/"):
-            explicit[replace] = value
+            replacements[replace] = value
         elif source:
-            explicit[replace] = source + value
+            replacements[replace] = source + value
         else:
             notify(
                 "Override Error",
@@ -357,7 +365,7 @@ def _parse_icon_overrides(root) -> IconOverrides:
                 "<source>; icon skipped; add <source> or use a full path",
             )
 
-    return IconOverrides(source=source, explicit=explicit)
+    return IconOverrides(replacements)
 
 
 def _parse_menu(
@@ -582,7 +590,13 @@ def _parse_shortcut_groupings(
     groupings_elem = _groupings_for_menu(root, menu_id)
     if groupings_elem is None:
         return []
+    return _parse_shortcut_items(groupings_elem, path, overrides)
 
+
+def _parse_shortcut_items(
+    elem, path: str, overrides: IconOverrides
+) -> list[Shortcut | ShortcutGroup | Content | Input]:
+    """Parse the shortcuts, groups, content and inputs under an element, in document order."""
     parsers = {
         "group": lambda child: _parse_shortcut_group(child, path, overrides),
         "shortcut": lambda child: _parse_shortcut(child, path, overrides),
@@ -590,7 +604,7 @@ def _parse_shortcut_groupings(
         "input": lambda child: _parse_input(child, path, overrides),
     }
     items: list[Shortcut | ShortcutGroup | Content | Input] = []
-    for child in groupings_elem:
+    for child in elem:
         parse = parsers.get(child.tag)
         parsed = parse(child) if parse else None
         if parsed:
@@ -615,7 +629,7 @@ def _parse_shortcut_group(
     path: str,
     icon_overrides: IconOverrides | None = None,
 ) -> ShortcutGroup | None:
-    """Parse a shortcut group element (supports nested groups, shortcuts, content, and inputs)."""
+    """Parse a shortcut group and its items, reporting one with no name, or no label unless flat."""
     overrides = icon_overrides or IconOverrides()
     group_name = get_attr(elem, "name")
     label = get_attr(elem, "label")
@@ -635,25 +649,7 @@ def _parse_shortcut_group(
 
     condition = get_attr(elem, "condition") or ""
     icon = get_attr(elem, "icon") or ""
-    items: list[Shortcut | ShortcutGroup | Content | Input] = []
-
-    for child in elem:
-        if child.tag == "shortcut":
-            shortcut = _parse_shortcut(child, path, overrides)
-            if shortcut:
-                items.append(shortcut)
-        elif child.tag == "group":
-            nested = _parse_shortcut_group(child, path, overrides)
-            if nested:
-                items.append(nested)
-        elif child.tag == "content":
-            content = parse_content(child, path, "Shortcut Error")
-            if content:
-                items.append(content)
-        elif child.tag == "input":
-            input_item = _parse_input(child, path, overrides)
-            if input_item:
-                items.append(input_item)
+    items = _parse_shortcut_items(elem, path, overrides)
 
     visible = get_attr(elem, "visible") or ""
     return ShortcutGroup(
