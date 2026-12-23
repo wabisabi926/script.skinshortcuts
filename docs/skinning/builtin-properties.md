@@ -178,7 +178,7 @@ Available when items have linked submenus.
 
 | Property | Description |
 |----------|-------------|
-| `hasSubmenu` | `True` if item has a submenu |
+| `hasSubmenu` | `True` if item has a submenu with at least one enabled item |
 | `submenuVisibility` | The item's own name (used to build a submenu visibility condition matching this item) |
 | `parent` | Name of the parent menu item (set on items in the combined `skinshortcuts-{menu}-submenu` include) |
 
@@ -340,9 +340,7 @@ Properties flow from:
 1. **Default values** - From menu's `<defaults>` section
 2. **Item values** - From `<item>` definition
 3. **User customizations** - From userdata
-4. **Fallback values** - From `properties.xml` fallbacks
-
-Fallbacks only apply when a property is empty and the fallback condition matches.
+4. **Fallback values** - From `properties.xml`, for properties not set by any of the above. See [Fallbacks](properties.md#fallbacks)
 
 ---
 

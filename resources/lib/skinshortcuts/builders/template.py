@@ -13,6 +13,7 @@ from ..conditions import (
     slot_suffixes,
     suffix_condition,
     suffix_property,
+    used_suffixes,
     with_defaults,
 )
 from ..constants import extract_path_from_action
@@ -64,16 +65,6 @@ def _replace_marker(
     if tail and replacements:
         last = replacements[-1]
         last.tail = (last.tail or "") + tail
-
-
-def _slot_suffixes_in_use(item: MenuItem) -> set[str]:
-    """Slot suffixes the item's properties use, plus the bare one."""
-    suffixes = {""}
-    for prop_name in item.properties:
-        _, dot, slot = prop_name.rpartition(".")
-        if dot and slot.isdigit():
-            suffixes.add(f".{slot}")
-    return suffixes
 
 
 class TemplateBuilder:
@@ -1025,9 +1016,9 @@ class TemplateBuilder:
         if not self.property_schema:
             return
 
-        suffixes_in_use = _slot_suffixes_in_use(item)
+        suffixes = used_suffixes(item.properties)
         for prop_name, fallback in self.property_schema.fallbacks.items():
-            for suffix in suffixes_in_use:
+            for suffix in suffixes:
                 suffixed_prop = f"{prop_name}{suffix}" if suffix else prop_name
 
                 if lookup(suffixed_prop, context, item.properties) is not None:
@@ -1058,7 +1049,7 @@ class TemplateBuilder:
         return self._eval_condition(condition, item, context)
 
     def _has_required_submenus(self, template: Template, item: MenuItem) -> bool:
-        """Whether an insertion's submenu has items; a template needing none counts as yes."""
+        """True when any insert's submenu has enabled items, or the template has no insert."""
         if template.controls is None:
             return True
 
@@ -1075,7 +1066,7 @@ class TemplateBuilder:
             submenu_id = f"{item.name}.{source}"
             submenu = self._menu_map.get(submenu_id)
 
-            if submenu and submenu.items:
+            if submenu and submenu.has_enabled_items():
                 return True
 
         return False

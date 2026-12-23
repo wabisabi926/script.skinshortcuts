@@ -17,7 +17,13 @@ except ImportError:
     IN_KODI = False
 
 
-from ..conditions import check_visible, evaluate_condition, lookup, suffix_condition
+from ..conditions import (
+    check_visible,
+    evaluate_condition,
+    lookup,
+    requires_met,
+    suffix_condition,
+)
 from ..constants import BACKGROUND_SIBLINGS, WIDGET_EXTRAS, WIDGET_SIBLINGS, WIDGETS_FILE
 from ..loaders.widget import load_widgets
 from ..localize import LANGUAGE, resolve_label
@@ -127,25 +133,6 @@ class PropertiesMixin:
         ) -> Background | None | Literal[False]:
             """Pick a background from groupings. False when the user picks "None"."""
 
-    def _requires_met(self, item: MenuItem, requires_name: str) -> bool:
-        """Whether a required property is set; a widget or background also counts by its path."""
-        if item.properties.get(requires_name, ""):
-            return True
-
-        base_name = requires_name.split(".")[0] if "." in requires_name else requires_name
-        suffix = "." + requires_name.split(".", 1)[1] if "." in requires_name else ""
-
-        if base_name == "widget":
-            path_name = f"widgetPath{suffix}"
-            if item.properties.get(path_name, ""):
-                return True
-        elif base_name == "background":
-            path_name = f"backgroundPath{suffix}"
-            if item.properties.get(path_name, ""):
-                return True
-
-        return False
-
     def _handle_property_button(self, button_id: int) -> bool:
         """Handle a property button click by the type the button or its property declares."""
         if not self.property_schema or not self.manager:
@@ -162,7 +149,7 @@ class PropertiesMixin:
         suffix = self.property_suffix if button.suffix else ""
         requires = button.requires or (prop.requires if prop else "")
         requires_name = f"{requires}{suffix}" if requires else ""
-        if requires_name and not self._requires_met(item, requires_name):
+        if not requires_met(requires_name, item.properties):
             xbmcgui.Dialog().notification(
                 LANGUAGE(32183),
                 LANGUAGE(32184) % requires_name,
@@ -278,16 +265,32 @@ class PropertiesMixin:
         self._refresh_selected_item()
 
     def _set_widget_properties(self, item: MenuItem, prefix: str, widget: Widget) -> None:
-        """Set widget properties on item; a non-custom widget clears the slot's custom widget."""
+        """Set widget properties; clears option values it rules out and a replaced custom widget."""
         self._log(f"Setting widget properties for {prefix}: {widget.name}")
 
         base, suffix = _split_suffix(prefix)
 
         related = widget.item_properties(item.name, base, suffix)
         self._set_item_property(item, prefix, widget.name, related, apply_suffix=False)
+        self._clear_stale_options(item, suffix)
 
         if widget.type != "custom" and self.manager is not None:
             self.manager.clear_custom_widget(self.menu_id, item.name, suffix)
+
+    def _clear_stale_options(self, item: MenuItem, suffix: str) -> None:
+        """Clear slot option values whose option conditions all fail; values no option has stay."""
+        if not self.property_schema:
+            return
+        item_props = self._get_item_properties(item)
+        for prop in self.property_schema.properties.values():
+            name = f"{prop.name}{suffix}"
+            value = lookup(name, item.properties)
+            offered = [opt for opt in prop.options if opt.value == value]
+            if offered and not any(
+                _condition_matches(opt.condition, item_props, suffix) for opt in offered
+            ):
+                self._log(f"Clearing {name}={value} on item {item.name}, ruled out by the widget")
+                self._set_item_property(item, name, None, apply_suffix=False)
 
     def _clear_widget_properties(self, item: MenuItem, prefix: str) -> None:
         """Clear all widget properties for a prefix."""
